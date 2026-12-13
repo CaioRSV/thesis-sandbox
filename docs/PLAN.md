@@ -43,11 +43,11 @@ distributed semantic caches, by type of data.
    │        ┌────▼─────┐           │
    │        │ Vector DB│  shared, partitioned, or per-node local index
    │        └──────────┘
-┌──▼─────────────────┐   ┌──────────────────────────────────┐
-│ Embeddings (Ollama)│   │ Domain simulators ("origin APIs") │
-│ LLM: Ollama | mock │◄──│ stocks · e-commerce · news ·      │
-└────────────────────┘   │ wiki · delivery · static control  │
-                         └──────────────────────────────────┘
+┌──▼────────────────────────┐   ┌──────────────────────────────────┐
+│ Model backends (OpenAI API)│   │ Domain simulators ("origin APIs") │
+│ embeddings: TEI            │◄──│ stocks · e-commerce · news ·      │
+│ generation: vLLM | mock    │   │ wiki · delivery · static control  │
+└────────────────────────────┘   └──────────────────────────────────┘
    Every request → structured event log (Parquet) + Prometheus/Grafana for live view
 ```
 
@@ -57,8 +57,8 @@ distributed semantic caches, by type of data.
 |---|---|
 | **Domain simulators** | Versioned ground-truth data, realistic update processes, API in the domain's own style |
 | **Gateway / cache node** | Pluggable lookup, freshness policy and topology; RAG pipeline on miss |
-| **Embedding service** | Real Ollama embedding model (always real — it drives hit/miss decisions) |
-| **LLM service** | Real Ollama model *or* calibrated mock (see §3) |
+| **Embedding service** | **TEI** (Hugging Face Text Embeddings Inference) — always real, it drives hit/miss decisions |
+| **LLM service** | **vLLM** *or* calibrated mock (see §3); Ollama only as fallback |
 | **Vector store** | Qdrant or Redis Stack (shared/partitioned); FAISS/hnswlib in-process (local) |
 | **Sync bus** | Invalidation and replication messages between nodes |
 | **Network emulation** | `tc netem` (or Pumba) between containers to emulate regions |
@@ -66,6 +66,19 @@ distributed semantic caches, by type of data.
 | **Harness** | YAML experiment → compose up → warm-up → load → collect → teardown |
 
 Stack: **Python 3.12, FastAPI, asyncio, httpx**, Docker Compose.
+
+### Model backend layer
+
+The gateway talks to models **only through OpenAI-compatible APIs** (`/v1/chat/completions`,
+`/v1/embeddings`), so each backend is a configuration choice, not a code change:
+
+| Role | Main | Alternatives |
+|---|---|---|
+| Generation | **vLLM** (production-grade serving: PagedAttention, continuous batching, automatic prefix caching) | mock (§3), Ollama (fallback), hosted API |
+| Embeddings | **TEI** — dedicated embedding server, the common self-hosted choice | vLLM embedding mode, TEI on CPU, hosted API |
+
+Using production-grade servers makes the measured behaviour (batching, KV-cache limits, prefix
+caching) representative of real deployments rather than of a desktop tool.
 
 ---
 
@@ -81,29 +94,73 @@ The LLM plays two roles, and only one of them needs a real model:
 
 So generation runs in one of two modes:
 
-- **Real mode** — Ollama with a small local model (e.g. `qwen2.5:3b` / `llama3.2:3b`, Q4).
-- **Mock mode** — an Ollama-compatible service that builds a deterministic, templated answer from
-  the retrieved data and reproduces the *measured* latency of the real model.
+- **Real mode** — vLLM with a small quantized model (default `Qwen2.5-3B-Instruct-AWQ`, 4-bit).
+- **Mock mode** — an OpenAI-compatible service that builds a deterministic, templated answer from
+  the retrieved data and reproduces the *measured* latency of the real server.
 
-**Keeping the latency findings real:**
-
-1. **Calibration** — for each domain, send a calibration set of prompts through real Ollama on
-   the target GPU; record prompt tokens, output tokens, time-to-first-token and total time, at
-   several concurrency levels.
-2. **Latency model** — mock latency = prefill(prompt tokens) + decode(output tokens), drawn from
-   the fitted distributions; output token counts also drawn from real runs.
-3. **Capacity emulation** — the mock has a limited number of concurrent "GPU slots" with a queue,
-   so misses get more expensive under load, as on real hardware.
-4. **Validation** — selected configurations are rerun end-to-end with the real LLM; latency
-   distributions are compared (p50/p95/p99, KS test) to show the mock did not distort results.
-5. **Generalisation** — latency profiles are parameters, so results can also be reported for a
-   "hosted API" profile (faster, priced per token) next to the local-GPU profile.
-
-Why: a single 10k-request run with a 3B model takes hours on a laptop GPU; full sweeps
-(configurations × repetitions × domains) would take weeks. Mock mode makes them take minutes and
-makes correctness checks exact (deterministic answers).
+Real mode is used for calibration, validation and the key comparisons (long unattended runs
+are acceptable: roughly 8–10 real runs per night). Mock mode is used for the full sweeps:
+hundreds of runs would take weeks with the real model, and minutes with the mock. Mock mode
+also makes correctness checks exact (deterministic answers).
 
 Answer *quality* (hallucination, phrasing) is out of scope and stated as such.
+
+### 3.1 How the mock reproduces vLLM
+
+vLLM does not have fixed slots: it uses **continuous batching** (requests join and leave the
+running batch at every decoding step), and the batch is limited by **KV-cache memory**
+(PagedAttention blocks). The mock models exactly that:
+
+- **Admission** — a request is admitted when its tokens fit in the remaining KV-cache budget
+  (measured from vLLM's startup log); otherwise it waits in a queue.
+- **Prefill** — time as a function of the tokens *actually computed*, i.e. after discounting the
+  prefix that vLLM's automatic prefix cache already holds (see below).
+- **Decode** — per-token time as a function of the current batch size, from a measured table;
+  decoding is simulated in small chunks so speed reacts when other requests join or leave.
+- **Output length** — sampled per domain from real runs.
+- **Noise** — sampled from the real residuals, never invented.
+
+**Prefix caching stays on**, as in production. The mock keeps a model of which prompt prefixes
+are cached (shared system prompt, repeated contexts) and charges prefill only for new tokens;
+the real server's cached-token counts are used to validate that model. Prefix caching is also
+a thesis topic in itself: it is an *exact-prefix, internal* cache below the *semantic,
+response-level* cache, so "semantic cache with vs without prefix caching" is an experiment
+dimension (§7).
+
+### 3.2 Calibration protocol
+
+- **Grid, not a single point** — embedding load scales with the *request* rate and generation
+  load with the *miss* rate, and both change with the cache strategy. Calibration therefore
+  covers a grid of **embedding request rate × generation concurrency**, measuring both
+  generation and embedding latency in every cell. In mock mode, the mock slows its simulated
+  generation according to the current embedding load, and adds the measured contention delay
+  to the (real) embedding calls, since the GPU is otherwise idle.
+- **Prefix variants** — calibrate with shared and with randomised prefixes, and report the
+  difference.
+- **Pinned setup** — vLLM/TEI versions, models, quantization, `max-model-len`,
+  `gpu-memory-utilization`, driver version and power mode are stored with each profile; a
+  profile is only valid for that exact setup.
+- **Drift check** — calibrate at the start and end of each session; log GPU clock, temperature
+  and power during every run.
+
+### 3.3 Validation criteria (fixed before running the validation)
+
+The same request trace (same seed and arrival times) is run through the real server and the
+mock, at low, medium and near-saturation load. P-values are not used as the criterion: with
+thousands of samples, a KS test rejects tiny, irrelevant differences. Instead:
+
+1. **Noise floor** — the real system is run twice on the same trace; the KS *D* statistic and
+   the Wasserstein distance (in ms) between those two runs define the run-to-run noise.
+   Criterion: mock-vs-real distances are **within the real-vs-real noise floor**.
+2. **Relevance** — the mock's error must be **< 20 % of the smallest difference between
+   strategies** that the thesis claims; otherwise that claim is not backed by the validation.
+3. **Tails** — p95 and p99 are compared separately, with **bootstrap confidence intervals**
+   (KS and Wasserstein are weak in the tail). TOST equivalence testing on percentiles is an
+   option.
+4. **Same conclusions** — for key experiments, real and mock mode must **rank the strategies
+   the same way** with similar gaps.
+
+These criteria are committed to the repository before the validation runs.
 
 ---
 
@@ -324,6 +381,14 @@ entity check (extract the entity and require it to match, to reduce false hits).
 
 **Scoping:** global vs per-user cache namespaces (required for delivery).
 
+**Model-side dimensions:**
+- **Embedding model** — at least two English models (e.g. `bge-small-en-v1.5` and a stronger
+  one such as `bge-base-en-v1.5` or `nomic-embed-text-v1.5`); the model largely decides the
+  false-hit rate.
+- **vLLM prefix caching** on vs off underneath the semantic cache.
+- **Latency profile** — local GPU vs hosted-API-like (mock mode), to generalise beyond one
+  laptop.
+
 ---
 
 ## 8. Metrics
@@ -359,6 +424,10 @@ All metrics are reported per domain and for the mixed workload.
   and latency profile, seed, repetitions.
 - `harness/run.py experiments/<exp>.yaml` → compose up with parameters → warm-up → load →
   collect event logs → teardown → `results/<exp>/<run>.parquet`.
+- **Unattended and resumable** — runs can be queued for hours (e.g. overnight). Each run is
+  saved as soon as it finishes; after a crash or reboot the harness skips completed runs and
+  resumes. Runs where the GPU state looks abnormal (model reloads, clock drops, errors) are
+  flagged, not silently kept.
 - `analysis/` turns results into plots (e.g. Pareto fronts of latency vs stale-hit rate,
   hit rate vs τ per domain).
 
@@ -368,14 +437,29 @@ All metrics are reported per domain and for the mixed workload.
 
 - **Host:** Windows + **WSL2**, Docker Desktop (WSL2 backend), Intel i7, **RTX 4050** (likely
   6 GB VRAM).
-- **GPU in containers:** NVIDIA Windows driver with WSL support + `--gpus all` / Compose `deploy`
-  device reservation. Fallback: Ollama running natively on Windows, reached via
-  `host.docker.internal`.
-- **Models:** generation `qwen2.5:3b` or `llama3.2:3b` (Q4, ~2–2.5 GB); embeddings
-  `nomic-embed-text` (~0.3 GB). Both fit in 6 GB together.
+- **GPU in containers:** recent NVIDIA Windows driver (≥ 580 for CUDA 13 images) + `--gpus all`
+  / Compose `deploy` device reservation.
+- **Images (pinned):** `vllm/vllm-openai:v0.34.0`,
+  `ghcr.io/huggingface/text-embeddings-inference:89-1.9.4` (RTX 40 / Ada build).
+- **Models:** generation `Qwen/Qwen2.5-3B-Instruct-AWQ` (4-bit, ~2 GB weights); embeddings
+  `BAAI/bge-small-en-v1.5`. Queries are in **English**, so English embedding models are used.
+- **Estimated VRAM budget (6 GB, to be confirmed by the smoke test):**
+
+  | Item | VRAM |
+  |---|---|
+  | vLLM model weights (4-bit 3B) | ~2 GB |
+  | vLLM KV-cache blocks | ~1.5–2 GB |
+  | TEI small model + CUDA overhead | ~0.5–0.8 GB |
+  | Windows display | remainder |
+
+- **Fallbacks, in order:** shorter `max-model-len` → `Qwen2.5-1.5B-Instruct-AWQ` → TEI on CPU
+  (removes GPU contention, documented as a variant) → Ollama for generation.
+- **Long unattended runs:** laptop plugged in, fixed power mode, Windows sleep disabled, Windows
+  Update paused during batches, WSL2 memory raised in `.wslconfig`.
 - Keep the repository **inside the WSL filesystem** (not `/mnt/c`) for I/O performance.
-- **To verify early (Milestone 1):** `tc netem` inside Docker Desktop's VM (needs `NET_ADMIN`
-  and the `sch_netem` kernel module); GPU passthrough to the Ollama container.
+- **Smoke test** (`scripts/smoke_test.sh`, see `docs/SMOKE_TEST.md`) verifies all of this
+  before Milestone 1 builds on it. Still to verify separately: `tc netem` inside Docker
+  Desktop's VM (needs `NET_ADMIN` and the `sch_netem` kernel module).
 
 ---
 
@@ -383,10 +467,11 @@ All metrics are reported per domain and for the mixed workload.
 
 ```
 thesis-sandbox/
+  scripts/          # smoke test and other one-off tools
   services/
     gateway/        # cache node: lookup, freshness, topology, RAG pipeline
     domains/        # simulator host + plugins: stocks, ecommerce, news, wiki, delivery, static
-    mock-llm/       # calibrated Ollama-compatible mock
+    mock-llm/       # calibrated OpenAI-compatible mock of vLLM
     loadgen/        # workload generator
   cache/            # strategy interfaces and implementations
   datasets/         # frozen query sets per domain
@@ -401,9 +486,11 @@ thesis-sandbox/
 
 ## 13. Milestones
 
-1. **Skeleton + domain interface** — gateway (no cache), embeddings + LLM via Ollama, loadgen,
-   event logging, harness; **stock market** as the first domain. Verify GPU and netem on WSL2.
-   Baseline numbers.
+0. **Smoke test** — vLLM + TEI on the target laptop (`docs/SMOKE_TEST.md`); pick the final
+   model/memory settings or a fallback from the results.
+1. **Skeleton + domain interface** — gateway (no cache), embeddings via TEI + generation via
+   vLLM, loadgen, event logging, resumable harness; **stock market** as the first domain.
+   Verify netem on WSL2. Baseline numbers.
 2. **Semantic cache, single node** — exact vs semantic vs semantic+entity check; τ sweep;
    false-hit measurement. LLM calibration + mock mode.
 3. **Remaining domains** — e-commerce, news, wiki, delivery, static control; each validated
@@ -424,6 +511,12 @@ thesis-sandbox/
   with realistic names; documented as a limitation.
 - **Single-host "distribution"** — mitigated by netem; results are about relative behaviour
   across topologies, not absolute WAN numbers.
-- **WSL2 specifics** (netem, GPU passthrough) — verified first in Milestone 1.
+- **6 GB VRAM** for vLLM + TEI together — checked by the smoke test, with the fallback chain in
+  §11.
+- **vLLM on WSL2** — vLLM targets Linux; under WSL2 it runs through Docker with GPU access,
+  which the smoke test verifies. Ollama remains the generation fallback.
+- **Laptop thermal/power limits** — GPU clock and temperature logged in every run; calibration
+  repeated at the start and end of each session.
+- **WSL2 specifics** (netem) — verified in Milestone 1.
 - **Optional 6th domain** (developer platform: repos/issues/CI, relational cascading
   invalidation) — only if time allows.

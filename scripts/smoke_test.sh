@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+# Smoke test for the GPU stack on the target machine (Windows + WSL2 + RTX 4050).
+#
+# Checks, in order:
+#   0. preflight: tools, NVIDIA driver, disk, free ports
+#   1. GPU visible inside Docker
+#   2. vLLM serving the generation model (and how much KV cache it got)
+#   3. TEI serving the embedding model next to it
+#   4. soak: mixed load on both for SOAK_MINUTES, logging latency + VRAM/clock/temp
+#
+# Every setting can be overridden with an environment variable, e.g.:
+#   LLM_MODEL=Qwen/Qwen2.5-1.5B-Instruct GPU_UTIL=0.7 ./scripts/smoke_test.sh
+# See docs/SMOKE_TEST.md.
+set -uo pipefail
+
+VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v0.34.0}
+TEI_IMAGE=${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:89-1.9.4}
+CUDA_TEST_IMAGE=${CUDA_TEST_IMAGE:-nvidia/cuda:12.4.1-base-ubuntu22.04}
+LLM_MODEL=${LLM_MODEL:-Qwen/Qwen2.5-3B-Instruct-AWQ}
+EMBED_MODEL=${EMBED_MODEL:-BAAI/bge-small-en-v1.5}
+GPU_UTIL=${GPU_UTIL:-0.6}            # share of total VRAM vLLM may reserve
+MAX_LEN=${MAX_LEN:-4096}             # max context length per request
+SOAK_MINUTES=${SOAK_MINUTES:-20}
+EMBED_RATE=${EMBED_RATE:-10}         # embedding requests per second during soak
+LEVELS=${LEVELS:-1,2,4,8}            # generation concurrency phases during soak
+VLLM_PORT=${VLLM_PORT:-8000}
+TEI_PORT=${TEI_PORT:-8080}
+HF_CACHE=${HF_CACHE:-$HOME/.cache/huggingface}
+TEI_CACHE=${TEI_CACHE:-$HOME/.cache/tei}
+STARTUP_TIMEOUT=${STARTUP_TIMEOUT:-1800}   # seconds to wait for model download + load
+MIN_DRIVER_MAJOR=${MIN_DRIVER_MAJOR:-580}  # the default vLLM image is built on CUDA 13
+KEEP=${KEEP:-0}                      # 1 = leave containers running at the end
+
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT=${OUT:-$ROOT/results/smoke/$(date +%Y%m%d-%H%M%S)}
+mkdir -p "$OUT"
+SUMMARY="$OUT/summary.txt"
+VLLM_NAME=ts-smoke-vllm
+TEI_NAME=ts-smoke-tei
+
+log()  { echo "$*" | tee -a "$SUMMARY"; }
+step() { log ""; log "== Step $1: $2 =="; }
+ok()   { log "  OK: $*"; }
+warn() { log "  WARN: $*"; }
+fail() {
+  log "  FAIL: $1"
+  shift
+  for hint in "$@"; do log "    hint: $hint"; done
+  log ""; log "Result: FAILED. Send $OUT (or at least summary.txt and the *.log files)."
+  exit 1
+}
+
+vram_used() {
+  nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null \
+    | head -1 | awk -F', *' '{print $1 " / " $2 " MiB"}'
+}
+
+cleanup() {
+  for c in "$VLLM_NAME" "$TEI_NAME"; do
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
+      docker logs "$c" > "$OUT/${c#ts-smoke-}.log" 2>&1 || true
+      [ "$KEEP" = 1 ] || docker rm -f "$c" >/dev/null 2>&1 || true
+    fi
+  done
+}
+trap cleanup EXIT
+
+wait_healthy() {  # name url timeout
+  local name=$1 url=$2 timeout=$3 start=$SECONDS
+  while (( SECONDS - start < timeout )); do
+    if curl -sf --noproxy '*' "$url" >/dev/null 2>&1; then return 0; fi
+    if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then return 2; fi
+    sleep 5
+  done
+  return 1
+}
+
+log "Thesis sandbox smoke test — $(date -Iseconds)"
+log "Output: $OUT"
+{
+  echo "VLLM_IMAGE=$VLLM_IMAGE"; echo "TEI_IMAGE=$TEI_IMAGE"; echo "LLM_MODEL=$LLM_MODEL"
+  echo "EMBED_MODEL=$EMBED_MODEL"; echo "GPU_UTIL=$GPU_UTIL"; echo "MAX_LEN=$MAX_LEN"
+  echo "SOAK_MINUTES=$SOAK_MINUTES"; echo "EMBED_RATE=$EMBED_RATE"; echo "LEVELS=$LEVELS"
+} > "$OUT/config.env"
+
+# ---------------------------------------------------------------- step 0
+step 0 "preflight"
+grep -qi microsoft /proc/version 2>/dev/null && ok "running inside WSL" || warn "not WSL (fine on native Linux)"
+case "$ROOT" in /mnt/*) warn "repo is on the Windows filesystem ($ROOT); clone it inside WSL (~/...) for speed";; esac
+for cmd in docker curl python3 nvidia-smi; do
+  command -v "$cmd" >/dev/null || fail "'$cmd' not found" \
+    "docker: install Docker Desktop and enable WSL integration for this distro" \
+    "nvidia-smi: install the NVIDIA Windows driver (it provides nvidia-smi inside WSL)"
+done
+docker info >/dev/null 2>&1 || fail "docker daemon not reachable" "start Docker Desktop; Settings > Resources > WSL integration"
+GPU_INFO=$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null | head -1)
+[ -n "$GPU_INFO" ] || fail "nvidia-smi returned no GPU" "update the NVIDIA Windows driver"
+ok "GPU: $GPU_INFO"
+DRIVER_MAJOR=$(echo "$GPU_INFO" | awk -F', *' '{print $2}' | cut -d. -f1)
+if [ -n "$DRIVER_MAJOR" ] && [ "$DRIVER_MAJOR" -lt "$MIN_DRIVER_MAJOR" ]; then
+  warn "driver $DRIVER_MAJOR < $MIN_DRIVER_MAJOR: the default vLLM image (CUDA 13) may refuse to start; update the NVIDIA driver"
+fi
+ok "VRAM in use before anything starts (Windows display etc.): $(vram_used)"
+FREE_GB=$(df -Pk "$HOME" | awk 'NR==2 {print int($4/1024/1024)}')
+[ "${FREE_GB:-0}" -ge 30 ] && ok "free disk in \$HOME: ${FREE_GB} GB" \
+  || warn "only ${FREE_GB} GB free in \$HOME; images + models need ~25 GB (Docker Desktop also stores images on its own disk)"
+for p in "$VLLM_PORT" "$TEI_PORT"; do
+  curl -s --noproxy '*' -o /dev/null "http://localhost:$p" && fail "port $p already in use" "stop whatever is using it, or set VLLM_PORT/TEI_PORT"
+done
+docker rm -f "$VLLM_NAME" "$TEI_NAME" >/dev/null 2>&1 || true
+mkdir -p "$HF_CACHE" "$TEI_CACHE"
+{ uname -a; echo; nvidia-smi; echo; docker version; } > "$OUT/environment.txt" 2>&1
+
+# ---------------------------------------------------------------- step 1
+step 1 "GPU inside Docker"
+if docker run --rm --gpus all "$CUDA_TEST_IMAGE" nvidia-smi > "$OUT/step1_docker_gpu.log" 2>&1; then
+  ok "containers can see the GPU"
+else
+  fail "a container with --gpus all could not run nvidia-smi (see step1_docker_gpu.log)" \
+    "update Docker Desktop and the NVIDIA Windows driver; restart WSL with 'wsl --shutdown' from Windows"
+fi
+
+# ---------------------------------------------------------------- step 2
+step 2 "vLLM ($LLM_MODEL, gpu-memory-utilization=$GPU_UTIL, max-model-len=$MAX_LEN)"
+log "  pulling image / downloading model on first run, this can take a while…"
+docker run -d --name "$VLLM_NAME" --gpus all --ipc=host -p "$VLLM_PORT:8000" \
+  -v "$HF_CACHE:/root/.cache/huggingface" ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} \
+  "$VLLM_IMAGE" "$LLM_MODEL" --gpu-memory-utilization "$GPU_UTIL" --max-model-len "$MAX_LEN" \
+  > "$OUT/step2_vllm_run.log" 2>&1 || fail "could not start the vLLM container (see step2_vllm_run.log)"
+wait_healthy "$VLLM_NAME" "http://localhost:$VLLM_PORT/health" "$STARTUP_TIMEOUT"; rc=$?
+docker logs "$VLLM_NAME" > "$OUT/vllm.log" 2>&1 || true
+if [ $rc -ne 0 ]; then
+  grep -iE "error|out of memory|cuda|memory" "$OUT/vllm.log" | tail -15 | sed 's/^/    | /' | tee -a "$SUMMARY"
+  fail "vLLM did not become healthy (see vllm.log)" \
+    "out of memory / no space for KV cache: try MAX_LEN=2048, or GPU_UTIL=0.7, or LLM_MODEL=Qwen/Qwen2.5-1.5B-Instruct-AWQ" \
+    "CUDA/driver errors: update the NVIDIA driver, or try an older VLLM_IMAGE tag" \
+    "fallback: Ollama for generation (tell Claude what failed)"
+fi
+ok "vLLM healthy; VRAM now $(vram_used)"
+grep -iE "kv cache|gpu blocks|maximum concurrency" "$OUT/vllm.log" | tail -4 | sed 's/^/    | /' | tee -a "$SUMMARY"
+RESP=$(curl -s --noproxy '*' "http://localhost:$VLLM_PORT/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d "{\"model\":\"$LLM_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"Say hello in five words.\"}],\"max_tokens\":20}")
+echo "$RESP" > "$OUT/step2_chat_test.json"
+echo "$RESP" | grep -q '"choices"' && ok "test completion works" || fail "test completion failed (see step2_chat_test.json)"
+
+# ---------------------------------------------------------------- step 3
+step 3 "TEI ($EMBED_MODEL) next to vLLM"
+docker run -d --name "$TEI_NAME" --gpus all -p "$TEI_PORT:80" -v "$TEI_CACHE:/data" \
+  ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} "$TEI_IMAGE" --model-id "$EMBED_MODEL" \
+  > "$OUT/step3_tei_run.log" 2>&1 || fail "could not start the TEI container (see step3_tei_run.log)"
+wait_healthy "$TEI_NAME" "http://localhost:$TEI_PORT/health" "$STARTUP_TIMEOUT"; rc=$?
+docker logs "$TEI_NAME" > "$OUT/tei.log" 2>&1 || true
+if [ $rc -ne 0 ]; then
+  grep -iE "error|memory|cuda" "$OUT/tei.log" | tail -10 | sed 's/^/    | /' | tee -a "$SUMMARY"
+  fail "TEI did not become healthy (see tei.log)" \
+    "no VRAM left: rerun with GPU_UTIL=0.5" \
+    "or run embeddings on the CPU: TEI_IMAGE=ghcr.io/huggingface/text-embeddings-inference:cpu-1.9.4"
+fi
+ok "TEI healthy; VRAM now $(vram_used)"
+RESP=$(curl -s --noproxy '*' "http://localhost:$TEI_PORT/embed" -H 'Content-Type: application/json' \
+  -d '{"inputs":"what is the price of AAPL?"}')
+DIM=$(echo "$RESP" | python3 -c "import sys,json; print(len(json.load(sys.stdin)[0]))" 2>/dev/null)
+[ -n "$DIM" ] && ok "test embedding works (dimension $DIM)" || fail "test embedding failed: $RESP"
+
+# ---------------------------------------------------------------- step 4
+step 4 "soak: ${SOAK_MINUTES} min, generation concurrency $LEVELS + embeddings at ${EMBED_RATE}/s"
+log "  keep the laptop plugged in; don't use the GPU for anything else meanwhile"
+python3 "$ROOT/scripts/smoke_load.py" --model "$LLM_MODEL" \
+  --vllm-url "http://localhost:$VLLM_PORT" --tei-url "http://localhost:$TEI_PORT" \
+  --minutes "$SOAK_MINUTES" --levels "$LEVELS" --embed-rate "$EMBED_RATE" --out "$OUT" \
+  2>&1 | tee -a "$SUMMARY"
+[ "${PIPESTATUS[0]}" -eq 0 ] || fail "soak had too many failed requests (see requests.csv)"
+docker ps --format '{{.Names}}' | grep -qx "$VLLM_NAME" || fail "vLLM died during the soak (see vllm.log)"
+docker ps --format '{{.Names}}' | grep -qx "$TEI_NAME" || fail "TEI died during the soak (see tei.log)"
+
+log ""
+log "Result: PASSED. Send $OUT back (summary.txt + summary.json are the important ones)."
