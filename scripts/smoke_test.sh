@@ -171,7 +171,13 @@ log "Output: $OUT"
 
 # ---------------------------------------------------------------- step 0
 step 0 "preflight"
-grep -qi microsoft /proc/version 2>/dev/null && ok "running inside WSL" || warn "not WSL (fine on native Linux)"
+if uname -r | grep -q -- '-Microsoft$'; then
+  fail "this is WSL 1; the GPU and Docker need WSL 2" \
+    "in PowerShell: wsl --update" \
+    "in PowerShell: wsl --set-version <your distro name> 2   (name from: wsl -l -v)" \
+    "then: wsl --set-default-version 2, and reopen the terminal"
+fi
+grep -qi microsoft /proc/version 2>/dev/null && ok "running inside WSL 2" || warn "not WSL (fine on native Linux)"
 case "$ROOT" in /mnt/*) warn "repo is on the Windows filesystem ($ROOT); clone it inside WSL (~/...) for speed";; esac
 for cmd in docker curl python3 nvidia-smi; do
   command -v "$cmd" >/dev/null || fail "'$cmd' not found" \
