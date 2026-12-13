@@ -226,6 +226,12 @@ def summarize(rows, gpu_path, args, wall_s):
         "latency_p95_ms": round(pct(elat, 95) * 1000, 1) if elat else None,
         "latency_p99_ms": round(pct(elat, 99) * 1000, 1) if elat else None,
     }
+    counts = {}
+    for r in rows:
+        if r[6] == 0:
+            key = f"{r[0]}: {r[7]}"
+            counts[key] = counts.get(key, 0) + 1
+    out["error_types"] = dict(sorted(counts.items(), key=lambda kv: -kv[1]))
     cols = {k: [] for k in GPU_FIELDS}
     try:
         with open(gpu_path) as f:
@@ -271,6 +277,10 @@ def print_summary(s):
           f"p50={e['latency_p50_ms']}ms p95={e['latency_p95_ms']}ms p99={e['latency_p99_ms']}ms")
     print("\n=== GPU ===")
     print(json.dumps(s["gpu"], indent=2))
+    if s["error_types"]:
+        print("\n=== Errors (count x type) ===")
+        for err, n in list(s["error_types"].items())[:15]:
+            print(f"{n:>6} x {err}")
 
 
 def main():

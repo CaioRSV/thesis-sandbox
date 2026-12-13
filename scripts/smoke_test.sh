@@ -35,19 +35,100 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${OUT:-$ROOT/results/smoke/$(date +%Y%m%d-%H%M%S)}
 mkdir -p "$OUT"
 SUMMARY="$OUT/summary.txt"
+ERRORS="$OUT/errors.txt"
+ISSUES="$OUT/.issues"   # one issue per block, turned into errors.txt at exit
+: > "$ISSUES"
 VLLM_NAME=ts-smoke-vllm
 TEI_NAME=ts-smoke-tei
+CURRENT_STEP="startup"
+FAIL_RECORDED=0
 
 log()  { echo "$*" | tee -a "$SUMMARY"; }
-step() { log ""; log "== Step $1: $2 =="; }
+step() { CURRENT_STEP="Step $1: $2"; log ""; log "== $CURRENT_STEP =="; }
 ok()   { log "  OK: $*"; }
-warn() { log "  WARN: $*"; }
+record_issue() {  # level message [hints...]
+  local level=$1 msg=$2; shift 2
+  {
+    echo "[$level] $CURRENT_STEP"
+    echo "  what: $msg"
+    for hint in "$@"; do echo "  try:  $hint"; done
+    echo
+  } >> "$ISSUES"
+}
+warn() { log "  WARN: $1"; record_issue WARNING "$@"; }
 fail() {
   log "  FAIL: $1"
-  shift
-  for hint in "$@"; do log "    hint: $hint"; done
-  log ""; log "Result: FAILED. Send $OUT (or at least summary.txt and the *.log files)."
+  for hint in "${@:2}"; do log "    hint: $hint"; done
+  record_issue ERROR "$@"
+  FAIL_RECORDED=1
   exit 1
+}
+
+write_error_report() {  # exit_code
+  local code=$1
+  if [ "$code" -ne 0 ] && [ "$FAIL_RECORDED" = 0 ]; then
+    record_issue ERROR "script stopped unexpectedly (exit code $code)" \
+      "if you pressed Ctrl+C, just rerun; otherwise send this folder"
+  fi
+  {
+    echo "Smoke test error report — $(date -Iseconds)"
+    if [ "$code" -eq 0 ]; then echo "Result: PASSED"; else echo "Result: FAILED (stopped at: $CURRENT_STEP)"; fi
+    echo "Folder: $OUT"
+    echo
+    echo "=================================================================="
+    echo " 1. Problems found (errors and warnings, in order)"
+    echo "=================================================================="
+    if [ -s "$ISSUES" ]; then
+      awk 'BEGIN{n=0} /^\[(ERROR|WARNING)\]/{n++; printf "%d. ", n} {print}' "$ISSUES"
+    else
+      echo "None."
+    fi
+    echo "=================================================================="
+    echo " 2. Error lines from the logs (last 25 matches per file)"
+    echo "=================================================================="
+    local found=0 f
+    for f in step1_docker_gpu.log step2_vllm_run.log vllm.log step2_chat_test.json \
+             step3_tei_run.log tei.log; do
+      [ -f "$OUT/$f" ] || continue
+      local lines
+      lines=$(grep -inE 'error|exception|traceback|out of memory|oom|failed|fatal|refus|denied|not found|cuda' \
+              "$OUT/$f" 2>/dev/null | grep -viE 'no error|errors=0' | tail -25)
+      if [ -n "$lines" ]; then
+        found=1
+        echo "--- $f ---"
+        echo "$lines" | cut -c1-300
+        echo
+      fi
+    done
+    [ "$found" = 1 ] || echo "No error lines found in the logs."
+    echo
+    echo "=================================================================="
+    echo " 3. Failed requests during the soak (grouped by error type)"
+    echo "=================================================================="
+    if [ -f "$OUT/requests.csv" ]; then
+      python3 - "$OUT/requests.csv" <<'PY'
+import csv, sys
+from collections import Counter
+rows = list(csv.DictReader(open(sys.argv[1])))
+bad = [r for r in rows if r["ok"] == "0"]
+print(f"{len(bad)} of {len(rows)} requests failed.")
+for (kind, err), n in Counter((r["kind"], r["error"]) for r in bad).most_common(15):
+    print(f"  {n:>6} x {kind:<5} {err[:200]}")
+PY
+    else
+      echo "The soak did not run."
+    fi
+  } > "$ERRORS"
+  rm -f "$ISSUES"
+  echo
+  if [ "$code" -ne 0 ] || grep -q '^\[' "$ERRORS" 2>/dev/null; then
+    cat "$ERRORS"
+  fi
+  echo
+  echo "Error report saved to: $ERRORS"
+  if [ "$code" -ne 0 ]; then
+    echo "Result: FAILED. Send the folder $OUT (errors.txt first)."
+  fi
 }
 
 vram_used() {
@@ -55,15 +136,20 @@ vram_used() {
     | head -1 | awk -F', *' '{print $1 " / " $2 " MiB"}'
 }
 
-cleanup() {
+on_exit() {
+  local code=$?
+  trap - EXIT INT TERM
   for c in "$VLLM_NAME" "$TEI_NAME"; do
     if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
       docker logs "$c" > "$OUT/${c#ts-smoke-}.log" 2>&1 || true
       [ "$KEEP" = 1 ] || docker rm -f "$c" >/dev/null 2>&1 || true
     fi
   done
+  write_error_report "$code"
+  exit "$code"
 }
-trap cleanup EXIT
+trap on_exit EXIT
+trap 'log "  interrupted"; record_issue ERROR "interrupted (Ctrl+C or terminal closed)" "rerun when ready"; FAIL_RECORDED=1; exit 130' INT TERM
 
 wait_healthy() {  # name url timeout
   local name=$1 url=$2 timeout=$3 start=$SECONDS
@@ -175,3 +261,4 @@ docker ps --format '{{.Names}}' | grep -qx "$TEI_NAME" || fail "TEI died during 
 
 log ""
 log "Result: PASSED. Send $OUT back (summary.txt + summary.json are the important ones)."
+CURRENT_STEP="finished"

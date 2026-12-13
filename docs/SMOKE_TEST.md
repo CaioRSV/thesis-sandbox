@@ -56,13 +56,15 @@ Everything lands in `results/smoke/<timestamp>/`:
 
 | File | Content |
 |---|---|
+| `errors.txt` | **Read this first if it fails**: numbered list of every error and warning with what to try, error lines pulled from the server logs, and failed soak requests grouped by type |
 | `summary.txt` | Step-by-step result, hints on failure, soak tables |
 | `summary.json` | Soak numbers: latency percentiles per concurrency, tokens/s, embedding latency, max VRAM, temperature, clock range |
 | `vllm.log`, `tei.log` | Server logs (KV-cache size, errors) |
 | `requests.csv`, `gpu.csv` | Raw per-request and per-sample data |
 | `environment.txt`, `config.env` | Driver, Docker version, settings used |
 
-Commit and push the folder, or paste `summary.txt`.
+Commit and push the folder, or paste `errors.txt` (on failure) / `summary.txt` (on success).
+The error report is written even if the script crashes or you press Ctrl+C, and it is printed at the end of the run.
 
 ## What we learn from it
 
