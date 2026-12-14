@@ -87,7 +87,7 @@ write_error_report() {  # exit_code
     echo " 2. Error lines from the logs (last 25 matches per file)"
     echo "=================================================================="
     local found=0 f
-    for f in step1_docker_gpu.log step2_vllm_run.log vllm.log step2_chat_test.json \
+    for f in step0_docker_info.log step1_docker_gpu.log step2_vllm_run.log vllm.log step2_chat_test.json \
              step3_tei_run.log tei.log; do
       [ -f "$OUT/$f" ] || continue
       local lines
@@ -184,7 +184,10 @@ for cmd in docker curl python3 nvidia-smi; do
     "docker: install Docker Desktop and enable WSL integration for this distro" \
     "nvidia-smi: install the NVIDIA Windows driver (it provides nvidia-smi inside WSL)"
 done
-docker info >/dev/null 2>&1 || fail "docker daemon not reachable" "start Docker Desktop; Settings > Resources > WSL integration"
+docker info > "$OUT/step0_docker_info.log" 2>&1 || fail "docker daemon not reachable (see step0_docker_info.log)" \
+  "open Docker Desktop on Windows and wait for 'Engine running'" \
+  "Docker Desktop > Settings > Resources > WSL integration: turn on your distro, Apply & restart, then reopen this terminal" \
+  "if the log says 'permission denied': sudo usermod -aG docker \$USER, then reopen this terminal"
 GPU_INFO=$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null | head -1)
 [ -n "$GPU_INFO" ] || fail "nvidia-smi returned no GPU" "update the NVIDIA Windows driver"
 ok "GPU: $GPU_INFO"
