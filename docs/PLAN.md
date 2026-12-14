@@ -439,7 +439,7 @@ All metrics are reported per domain and for the mixed workload.
   6 GB VRAM).
 - **GPU in containers:** recent NVIDIA Windows driver (≥ 580 for CUDA 13 images) + `--gpus all`
   / Compose `deploy` device reservation.
-- **Images (pinned):** `vllm/vllm-openai:v0.34.0`,
+- **Images (pinned):** `vllm/vllm-openai:v0.34.0` (CUDA 13, driver ≥ 580; fallback `v0.11.0` on CUDA 12.8 for driver ≥ 570),
   `ghcr.io/huggingface/text-embeddings-inference:89-1.9.4` (RTX 40 / Ada build).
 - **Models:** generation `Qwen/Qwen2.5-3B-Instruct-AWQ` (4-bit, ~2 GB weights); embeddings
   `BAAI/bge-small-en-v1.5`. Queries are in **English**, so English embedding models are used.

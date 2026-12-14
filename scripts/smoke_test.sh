@@ -13,7 +13,9 @@
 # See docs/SMOKE_TEST.md.
 set -uo pipefail
 
-VLLM_IMAGE=${VLLM_IMAGE:-vllm/vllm-openai:v0.34.0}
+DEFAULT_VLLM_IMAGE=vllm/vllm-openai:v0.34.0   # CUDA 13 -> NVIDIA driver >= 580
+FALLBACK_VLLM_IMAGE=vllm/vllm-openai:v0.11.0  # CUDA 12.8 -> NVIDIA driver >= 570
+VLLM_IMAGE=${VLLM_IMAGE:-$DEFAULT_VLLM_IMAGE}
 TEI_IMAGE=${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:89-1.9.4}
 CUDA_TEST_IMAGE=${CUDA_TEST_IMAGE:-nvidia/cuda:12.4.1-base-ubuntu22.04}
 LLM_MODEL=${LLM_MODEL:-Qwen/Qwen2.5-3B-Instruct-AWQ}
@@ -206,7 +208,12 @@ GPU_INFO=$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,
 ok "GPU: $GPU_INFO"
 DRIVER_MAJOR=$(echo "$GPU_INFO" | awk -F', *' '{print $2}' | cut -d. -f1)
 if [ -n "$DRIVER_MAJOR" ] && [ "$DRIVER_MAJOR" -lt "$MIN_DRIVER_MAJOR" ]; then
-  warn "driver $DRIVER_MAJOR < $MIN_DRIVER_MAJOR: the default vLLM image (CUDA 13) may refuse to start; update the NVIDIA driver"
+  if [ "$VLLM_IMAGE" = "$DEFAULT_VLLM_IMAGE" ]; then
+    fail "NVIDIA driver $DRIVER_MAJOR is too old for $VLLM_IMAGE (built on CUDA 13, needs driver >= $MIN_DRIVER_MAJOR)" \
+      "recommended: update the NVIDIA driver on Windows (NVIDIA App, or nvidia.com drivers for your GPU), restart Windows, rerun" \
+      "or use an older vLLM built on CUDA 12.8: VLLM_IMAGE=$FALLBACK_VLLM_IMAGE ./scripts/smoke_test.sh  (another ~10 GB download)"
+  fi
+  warn "driver $DRIVER_MAJOR < $MIN_DRIVER_MAJOR; using $VLLM_IMAGE, make sure its CUDA version matches your driver"
 fi
 ok "VRAM in use before anything starts (Windows display etc.): $(vram_used)"
 FREE_GB=$(df -Pk "$HOME" | awk 'NR==2 {print int($4/1024/1024)}')
@@ -231,10 +238,16 @@ fi
 # ---------------------------------------------------------------- step 2
 step 2 "vLLM ($LLM_MODEL, gpu-memory-utilization=$GPU_UTIL, max-model-len=$MAX_LEN)"
 pull_image "$VLLM_IMAGE" "$OUT/step2_pull_vllm.log"
+# newer images run "vllm serve <model>", older ones the api_server module, which needs --model
+if docker image inspect --format '{{json .Config.Entrypoint}}' "$VLLM_IMAGE" 2>/dev/null | grep -q '"serve"'; then
+  VLLM_MODEL_ARG="$LLM_MODEL"
+else
+  VLLM_MODEL_ARG="--model $LLM_MODEL"
+fi
 log "  starting vLLM (first run also downloads the model, ~2 GB)…"
 docker run -d --name "$VLLM_NAME" --gpus all --ipc=host -p "$VLLM_PORT:8000" \
   -v "$HF_CACHE:/root/.cache/huggingface" ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} \
-  "$VLLM_IMAGE" "$LLM_MODEL" --gpu-memory-utilization "$GPU_UTIL" --max-model-len "$MAX_LEN" \
+  "$VLLM_IMAGE" $VLLM_MODEL_ARG --gpu-memory-utilization "$GPU_UTIL" --max-model-len "$MAX_LEN" \
   > "$OUT/step2_vllm_run.log" 2>&1 || fail "could not start the vLLM container (see step2_vllm_run.log)"
 wait_healthy "$VLLM_NAME" "http://localhost:$VLLM_PORT/health" "$STARTUP_TIMEOUT"; rc=$?
 docker logs "$VLLM_NAME" > "$OUT/vllm.log" 2>&1 || true
