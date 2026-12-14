@@ -87,8 +87,8 @@ write_error_report() {  # exit_code
     echo " 2. Error lines from the logs (last 25 matches per file)"
     echo "=================================================================="
     local found=0 f
-    for f in step0_docker_info.log step1_docker_gpu.log step2_vllm_run.log vllm.log step2_chat_test.json \
-             step3_tei_run.log tei.log; do
+    for f in step0_docker_info.log step1_docker_gpu.log step2_pull_vllm.log step2_vllm_run.log vllm.log step2_chat_test.json \
+             step3_pull_tei.log step3_tei_run.log tei.log; do
       [ -f "$OUT/$f" ] || continue
       local lines
       lines=$(grep -inE 'error|exception|traceback|out of memory|oom|failed|fatal|refus|denied|not found|cuda' \
@@ -156,9 +156,22 @@ wait_healthy() {  # name url timeout
   while (( SECONDS - start < timeout )); do
     if curl -sf --noproxy '*' "$url" >/dev/null 2>&1; then return 0; fi
     if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then return 2; fi
+    if (( (SECONDS - start) % 60 < 5 && SECONDS - start >= 5 )); then
+      echo "    … $(( (SECONDS - start) / 60 )) min, still starting. Last log line:" \
+           "$(docker logs --tail 1 "$name" 2>&1 | cut -c1-150)"
+    fi
     sleep 5
   done
   return 1
+}
+
+pull_image() {  # image logfile
+  if docker image inspect "$1" >/dev/null 2>&1; then ok "image already downloaded: $1"; return 0; fi
+  log "  downloading $1 (first run only; progress below)"
+  docker pull "$1" 2>&1 | tee "$2"
+  [ "${PIPESTATUS[0]}" -eq 0 ] || fail "could not download $1 (see $(basename "$2"))" \
+    "check your internet connection and free disk space, then rerun (finished parts are kept)"
+  ok "downloaded $1"
 }
 
 log "Thesis sandbox smoke test — $(date -Iseconds)"
@@ -217,7 +230,8 @@ fi
 
 # ---------------------------------------------------------------- step 2
 step 2 "vLLM ($LLM_MODEL, gpu-memory-utilization=$GPU_UTIL, max-model-len=$MAX_LEN)"
-log "  pulling image / downloading model on first run, this can take a while…"
+pull_image "$VLLM_IMAGE" "$OUT/step2_pull_vllm.log"
+log "  starting vLLM (first run also downloads the model, ~2 GB)…"
 docker run -d --name "$VLLM_NAME" --gpus all --ipc=host -p "$VLLM_PORT:8000" \
   -v "$HF_CACHE:/root/.cache/huggingface" ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} \
   "$VLLM_IMAGE" "$LLM_MODEL" --gpu-memory-utilization "$GPU_UTIL" --max-model-len "$MAX_LEN" \
@@ -240,6 +254,7 @@ echo "$RESP" | grep -q '"choices"' && ok "test completion works" || fail "test c
 
 # ---------------------------------------------------------------- step 3
 step 3 "TEI ($EMBED_MODEL) next to vLLM"
+pull_image "$TEI_IMAGE" "$OUT/step3_pull_tei.log"
 docker run -d --name "$TEI_NAME" --gpus all -p "$TEI_PORT:80" -v "$TEI_CACHE:/data" \
   ${HF_TOKEN:+-e HF_TOKEN="$HF_TOKEN"} "$TEI_IMAGE" --model-id "$EMBED_MODEL" \
   > "$OUT/step3_tei_run.log" 2>&1 || fail "could not start the TEI container (see step3_tei_run.log)"
