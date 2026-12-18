@@ -89,7 +89,7 @@ write_error_report() {  # exit_code
     echo " 2. Error lines from the logs (last 25 matches per file)"
     echo "=================================================================="
     local found=0 f
-    for f in step0_docker_info.log step1_docker_gpu.log step2_pull_vllm.log step2_vllm_run.log vllm.log step2_chat_test.json \
+    for f in step0_docker_info.log step1_docker_gpu.log step2_pull_vllm.log step2_image_check.log step2_vllm_run.log vllm.log step2_chat_test.json \
              step3_pull_tei.log step3_tei_run.log tei.log; do
       [ -f "$OUT/$f" ] || continue
       local lines
@@ -238,6 +238,18 @@ fi
 # ---------------------------------------------------------------- step 2
 step 2 "vLLM ($LLM_MODEL, gpu-memory-utilization=$GPU_UTIL, max-model-len=$MAX_LEN)"
 pull_image "$VLLM_IMAGE" "$OUT/step2_pull_vllm.log"
+log "  checking that the image is intact (imports numpy, torch, vllm)…"
+if docker run --rm --entrypoint python3 "$VLLM_IMAGE" -c \
+     "import numpy, torch, vllm; print('numpy', numpy.__version__, 'torch', torch.__version__, 'vllm', vllm.__version__)" \
+     > "$OUT/step2_image_check.log" 2>&1; then
+  ok "image OK: $(tail -1 "$OUT/step2_image_check.log")"
+else
+  tail -5 "$OUT/step2_image_check.log" | sed 's/^/    | /' | tee -a "$SUMMARY"
+  fail "the vLLM image is damaged: its own Python packages fail to import (see step2_image_check.log)" \
+    "most likely its download/unpack was interrupted earlier (e.g. the disk filled up)" \
+    "fix: docker rmi $VLLM_IMAGE   then rerun this script to download it again (~10 GB)" \
+    "if a fresh download still fails, the release itself is broken: VLLM_IMAGE=vllm/vllm-openai:v0.33.0 ./scripts/smoke_test.sh"
+fi
 # newer images run "vllm serve <model>", older ones the api_server module, which needs --model
 if docker image inspect --format '{{json .Config.Entrypoint}}' "$VLLM_IMAGE" 2>/dev/null | grep -q '"serve"'; then
   VLLM_MODEL_ARG="$LLM_MODEL"
